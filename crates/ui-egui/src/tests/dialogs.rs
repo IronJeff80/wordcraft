@@ -497,7 +497,14 @@ fn nav_pane_tabs_switch_on_click() {
     }
     for (label, key) in [("Pages", "pages"), ("Results", "results"), ("Headings", "headings")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // Wait for the tab switch without `h.run()`, since page texture loads can keep requesting repaints (#9658).
+        for _ in 0..8 {
+            h.step();
+            if h.state().ui.nav_tab == key {
+                break;
+            }
+        }
+        h.run_steps(4);
         assert_eq!(h.state().ui.nav_tab, key);
     }
 }
@@ -536,7 +543,41 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
                 break;
             }
         }
+        // Step a few more frames so deferred commands or panel redraws cannot drop highlights unnoticed (#9657).
+        h.run_steps(4);
         assert_eq!(h.state().ui.nav_tab, key);
         assert_eq!(found_count(&mut h), 2, "tab `{label}` must keep both search highlights");
     }
+}
+
+#[test]
+fn find_next_from_dialog_does_not_paint_nav_pane_highlights_when_pane_query_differs() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. Kilns cool.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    for _ in 0..2 {
+        h.step();
+    }
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+
+    // Navigation pane search box is empty: edit.findNext must not paint all matches.
+    h.state_mut().run("edit.findNext", json!({"text": "Kilns"})).unwrap();
+    h.step();
+    assert_eq!(found_count(&mut h), 0, "empty nav pane search box must not highlight Find Next matches");
+
+    // Navigation pane holds a different query ("cool"): edit.findNext for "Kilns" must not paint "Kilns" matches.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("cool".into()));
+    h.step();
+    h.step();
+    assert_eq!(found_count(&mut h), 1, "nav pane search highlights its own query");
+    assert!(h.query_by_label("1 results").is_some(), "Results tab shows the matching count");
+    h.state_mut().run("edit.findNext", json!({"text": "Kilns"})).unwrap();
+    h.step();
+    assert_eq!(found_count(&mut h), 0, "Find Next with a different query must not paint nav pane highlights");
+    assert!(h.query_by_label("0 results").is_some(), "Results tab must not list matches from a different query");
 }

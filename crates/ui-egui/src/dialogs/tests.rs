@@ -774,7 +774,7 @@ fn font_dialog_reads_pending_markdown_source_formatting() {
     app.session.run("view.markdownSource", &json!({"value": true})).unwrap();
     app.session.run("view.markdownSourceText", &json!({"text": "**Example**\n"})).unwrap();
     assert!(app.session.md_source.as_ref().unwrap().is_pending());
-    assert_eq!(wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session).0["bold"], false);
+    assert_eq!(wordcraft_engine::cmd::format::cached_state(&app.session)["bold"], false);
     assert_eq!(app.session.undo_depth(), undo_before);
 
     app.run("ui.dialog", json!({"name": "font"})).unwrap();
@@ -821,6 +821,7 @@ fn font_dialog_shows_asian_picker_for_a_named_face_text_or_locale_but_not_a_lati
         h.run_steps(2);
         let before = h.state_mut().session.run("format.state", &json!({})).unwrap();
         assert_eq!(before["fontEastAsia"], latin, "both cases report the same displayed family");
+        assert_eq!(before["namedEastAsianFont"], !theme, "format.state exposes whether the East Asian family is named");
 
         let previous = crate::i18n::current();
         crate::i18n::apply_language(lang);
@@ -1179,6 +1180,23 @@ fn changing_font_to_missing_announces_note_in_live_region() {
     }
     let announced = live_text(&h);
     assert!(announced.iter().any(|t| t == &note), "expected live announcement {note:?}, got {announced:?}");
+
+    // #9670: switching to another missing font with the same substitute still announces the new note.
+    const MISSING_TWO: &str = "MissingScreenReaderFontTwo";
+    let sub_two = h.state_mut().font_dialog_warning(MISSING_TWO).expect("second missing font warning");
+    assert_eq!(sub_two, substitute);
+    let note_two = format!("{} {}", words.shown_as.fill(&[("family", MISSING_TWO), ("face", &sub_two)]), words.add_font.as_str());
+    h.get_by_role_and_label(Role::ComboBox, "Font:").click();
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text(MISSING_TWO.into()));
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    let announced = live_text(&h);
+    assert!(announced.iter().any(|t| t == &note_two), "expected live announcement {note_two:?}, got {announced:?}");
 }
 
 // ---------------------------------------------------------------- Find and Replace
@@ -1484,6 +1502,9 @@ fn page_setup_stages_a_reduced_gutter_before_resizing() {
         ((600.0, 900.0), (-400.0, 400.0, 20.0, 20.0), 500.0, (500.0, 1000.0), (-400.0, 500.0, 20.0, 20.0), 20.0),
         // Even the reduced gutter cannot fit the turned old width of 600 pt.
         ((900.0, 600.0), (20.0, 20.0, 20.0, 20.0), 800.0, (650.0, 800.0), (30.0, 30.0, 10.0, 10.0), 590.0),
+        // #9667: a larger or unchanged gutter on a rotated page also clears the turned old width.
+        ((900.0, 600.0), (20.0, 20.0, 100.0, 100.0), 590.0, (700.0, 800.0), (20.0, 20.0, 10.0, 10.0), 600.0),
+        ((900.0, 600.0), (20.0, 20.0, 100.0, 100.0), 590.0, (700.0, 800.0), (20.0, 20.0, 10.0, 10.0), 590.0),
     ] {
         let mut app = app_with("Page");
         let s = &mut app.session.doc.last_section;
@@ -2599,14 +2620,19 @@ fn unsaved_changes_dialog_shakes_on_outside_click_and_clears_on_close() {
 
         // Attempt window close while dirty. Prompt opens peacefully without shaking.
         h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-        h.step();
-        h.step();
+        h.run_steps(6);
 
         let prompt_id = h.state().closing.as_ref().and_then(|c| c.prompt).expect("Save Changes prompt is open");
         let key = chrome::nudge_id(&h.ctx, prompt_id);
         let started = |h: &egui_kittest::Harness<'_, WordApp>| h.ctx.data(|d| d.get_temp::<f64>(key));
 
         assert_eq!(started(&h), None, "{animations:?}: prompt opens peacefully without shaking");
+
+        let rect = craft::ui::runtime::overlay::top(&h.ctx)
+            .and_then(|id| craft::ui::runtime::overlay::entry(&h.ctx, id))
+            .map(|e| e.rect)
+            .or_else(|| h.ctx.memory(|m| m.top_modal_layer().and_then(|l| m.area_rect(l.id))))
+            .expect("dialog rect exists");
 
         let look = |h: &egui_kittest::Harness<'_, WordApp>| {
             let shapes = &h.output().shapes;
@@ -2628,8 +2654,19 @@ fn unsaved_changes_dialog_shakes_on_outside_click_and_clears_on_close() {
                 egui::Shape::Text(t) if t.galley.text() == "Save" || t.galley.text() == "Don't Save" || t.galley.text() == "Cancel" => Some(t.pos.x),
                 _ => None,
             });
-            let border_flashes =
-                flat.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.fill == egui::Color32::TRANSPARENT)).count();
+            let border_flashes = flat
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        egui::Shape::Rect(r)
+                            if r.stroke.width > 0.0
+                                && r.fill == egui::Color32::TRANSPARENT
+                                && r.rect.expand(4.0).contains_rect(rect)
+                                && rect.expand(8.0).contains_rect(r.rect)
+                    )
+                })
+                .count();
             (save_x, border_flashes)
         };
 
@@ -2637,11 +2674,6 @@ fn unsaved_changes_dialog_shakes_on_outside_click_and_clears_on_close() {
         let baseline_flashes = look(&h).1;
 
         // Clicking beside the dialog triggers the nudge
-        let rect = craft::ui::runtime::overlay::top(&h.ctx)
-            .and_then(|id| craft::ui::runtime::overlay::entry(&h.ctx, id))
-            .map(|e| e.rect)
-            .or_else(|| h.ctx.memory(|m| m.top_modal_layer().and_then(|l| m.area_rect(l.id))))
-            .expect("dialog rect exists");
         let beside = egui::pos2(rect.min.x - 20.0, rect.min.y - 20.0);
         assert!(!rect.contains(beside));
 

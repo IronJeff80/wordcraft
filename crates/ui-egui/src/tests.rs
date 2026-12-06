@@ -145,8 +145,11 @@ fn non_latin_names_in_the_recover_list_get_a_face() {
     let (h_latin, spy_latin) = with_copy("Synthetic draft");
     assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
     assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
-    let (h_cjk, spy_cjk) = with_copy("会议记录-草稿");
-    assert!(h_cjk.query_by_label("会议记录-草稿").is_some(), "a CJK name in Recover is listed");
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
     assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
 }
 
@@ -4660,4 +4663,28 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
+/// says so in the status bar and stops until the user saves.
+#[test]
+fn autosave_leaves_a_file_another_program_changed() {
+    let dir = scratch("autosave-theirs");
+    let path = dir.join("shared.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    let theirs = wordcraft_engine::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs")).unwrap();
+    std::fs::write(&path, &theirs).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    a.run("text.insert", json!({"text": "More "})).unwrap();
+    a.status = None;
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their changes stay");
+    let msg = status_text(&a).unwrap_or_default().to_string();
+    assert!(msg.contains("AutoSave") && msg.contains("shared.docx"), "{msg:?}");
+    assert!(!a.autosaves(), "AutoSave stops for the file");
+    assert!(a.session.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }
