@@ -134,12 +134,7 @@ impl Checker<'_> {
             if story == StoryRef::Body {
                 self.body_structure(&path, p, rp.outline_level, &mut last_level, &mut blank);
             }
-            if p.runs.iter().any(|r| r.props.link.is_some()) {
-                let txt = p.plain_text().to_lowercase();
-                if txt.contains("click here") {
-                    self.push(json!({"kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive", "where": path.0, "pos": at(story, &path, 0)}));
-                }
-            }
+            self.links(story, &path, p);
             self.contrast(story, &path, p, rp.shading, background);
         }
         self.blank_run(&blank);
@@ -191,14 +186,20 @@ impl Checker<'_> {
                 continue;
             }
             let titled = o.frame().is_some_and(|(_, _, f)| !f.alt.title.trim().is_empty());
-            let described = !o.alt_text().trim().is_empty() || titled;
-            if !described && !self.speaks_for_itself(o) {
-                let (rule, issue) = match o {
-                    InlineObject::Graphic { .. } => ("altText", "Chart or diagram has no alternative text"),
-                    _ => ("altText", "Missing alternative text"),
-                };
+            let description = o.alt_text().trim();
+            let issue = if matches!(o, InlineObject::Image { ole: None, .. }) && looks_like_image_filename(description) {
+                Some("Alternative text is a file name")
+            } else if description.is_empty() && !titled && !self.speaks_for_itself(o) {
+                Some(match o {
+                    InlineObject::Graphic { .. } => "Chart or diagram has no alternative text",
+                    _ => "Missing alternative text",
+                })
+            } else {
+                None
+            };
+            if let Some(issue) = issue {
                 self.push(json!({
-                    "kind": "error", "rule": rule, "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
+                    "kind": "error", "rule": "altText", "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
                     "fix": "Describe it in the Alt Text pane (object.altText), or mark it decorative",
                     "action": {"label": "Mark as decorative", "command": "object.altText", "params": {"decorative": true}},
                 }));
@@ -297,6 +298,17 @@ impl Checker<'_> {
     }
 }
 
+/// Flag a bare image file name, while allowing descriptions that mention one.
+fn looks_like_image_filename(description: &str) -> bool {
+    let Some((stem, extension)) = description.rsplit_once('.') else { return false };
+    stem.trim_start_matches('_').chars().next().is_some_and(char::is_alphanumeric)
+        && stem.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "avif" | "bmp" | "emf" | "gif" | "heic" | "heif" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "tif" | "tiff" | "webp" | "wmf"
+        )
+}
+
 fn kind_of(o: &InlineObject) -> &'static str {
     match o {
         InlineObject::Image { ole: Some(_), .. } => "object",
@@ -306,6 +318,29 @@ fn kind_of(o: &InlineObject) -> &'static str {
         InlineObject::Shape { .. } => "shape",
         InlineObject::Group { .. } => "group",
         _ => "object",
+    }
+}
+
+impl Checker<'_> {
+    /// A hyperlink can cross character-format runs, but a change of target ends it.
+    fn links(&mut self, story: StoryRef, path: &Path, para: &Paragraph) {
+        let mut end = 0;
+        for runs in para.runs.chunk_by(|a, b| a.props.link == b.props.link) {
+            let start = end;
+            end += runs.iter().map(|run| run.len).sum::<usize>();
+            if runs[0].props.link.is_none() || para.text.get(start..end).is_none_or(|text| !text.trim().eq_ignore_ascii_case("click here")) {
+                continue;
+            }
+            if runs.iter().any(|r| r.props.del.is_some() || self.doc.styles.resolve_char(para.props.style.as_deref(), &r.props).hidden) {
+                continue;
+            }
+            let anchor = Pos::new(story, path.clone(), start);
+            let focus = Pos::new(story, path.clone(), end);
+            self.push(json!({
+                "kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive",
+                "where": path.0, "pos": anchor, "select": {"anchor": anchor, "focus": focus},
+            }));
+        }
     }
 }
 
@@ -345,9 +380,115 @@ mod tests {
     }
 
     #[test]
+    fn picture_alt_text_reports_standalone_filenames_only() {
+        use wordcraft_doc::para::{AltText, Float, InlineObject};
+        use wordcraft_doc::{Path, StoryRef};
+
+        let cases = [
+            ("", "", false, false),
+            ("IMG_2041.png", "", false, false),
+            (" scanned-v2.JPEG ", "", false, false),
+            ("Red square in the upper left", "", false, false),
+            ("Map of the town reproduced from IMG_2041.png", "", false, false),
+            ("X", "", false, false),
+            ("picture", "", false, false),
+            ("v2.1", "", false, false),
+            ("", "Red square", false, false),
+            ("DECORATIVE.png", "", true, false),
+            ("HIDDEN.png", "", false, true),
+            ("_DSC2041.JPG", "", false, false),
+            ("__--.JPG", "", false, false),
+        ];
+        let body = cases.map(|_| "Drawing").join("\n");
+        let mut doc = Document::from_text(&body);
+        doc.core.title = "Accessibility fixture".into();
+        for (index, (description, title, decorative, hidden)) in cases.into_iter().enumerate() {
+            let picture = InlineObject::Image {
+                media: "fixture.png".into(),
+                w: 20.0,
+                h: 20.0,
+                alt: description.into(),
+                float: Float { alt: AltText { title: title.into(), decorative, ..Default::default() }, hidden, ..Default::default() },
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            let para = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            para.insert_object(para.text.len(), picture, &Default::default()).unwrap();
+        }
+        let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
+        let issues: Vec<_> = report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["rule"] == "altText")
+            .map(|issue| (&issue["where"], &issue["kind"], &issue["issue"]))
+            .collect();
+        assert_eq!(
+            issues,
+            [
+                (&json!([0]), &json!("error"), &json!("Missing alternative text")),
+                (&json!([1]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([2]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([11]), &json!("error"), &json!("Alternative text is a file name")),
+            ]
+        );
+    }
+
+    #[test]
     fn contrast_ratio_matches_wcag() {
         assert!((super::contrast_ratio(Rgb::BLACK, Rgb::WHITE) - 21.0).abs() < 0.01);
         assert!((super::contrast_ratio(Rgb(0x77, 0x77, 0x77), Rgb::WHITE) - 4.48).abs() < 0.01);
+    }
+
+    #[test]
+    fn accessibility_selects_exact_link_text_across_formatting_runs() {
+        use wordcraft_doc::{CharProps, Path, StoryRef};
+
+        let rows: &[&[(&str, Option<&str>, bool, bool)]] = &[
+            &[("For readers who click here, see ", None, false, false), ("Course syllabus", Some("a"), false, false)],
+            &[("Résumé – ", None, false, false), ("click here", Some("a"), false, false), (" for details.", None, false, false)],
+            &[
+                ("Å ", None, false, false),
+                ("click here", Some("a"), false, false),
+                (" and ", None, false, false),
+                ("click here", Some("b"), false, false),
+            ],
+            &[("Résumé ", None, false, false), ("Click", Some("c"), true, false), (" HERE", Some("c"), false, false), (".", None, false, false)],
+            &[("Reference URL: https://example.org/reading", None, false, false)],
+            &[("https://example.org/reading", Some("b"), false, false)],
+            &[("here", Some("b"), false, false), ("; ", None, false, false), ("Read more about the syllabus", Some("b"), false, false)],
+            &[("Click here to read the course syllabus", Some("c"), false, false)],
+            &[("click", Some("b"), false, false), (" here", Some("c"), false, false)],
+            &[("The sign said click here yesterday.", None, false, false)],
+            &[("Visible text ", None, false, false), ("click here", Some("a"), false, true)],
+        ];
+        let mut doc = Document::from_text(&"\n".repeat(rows.len() - 1));
+        doc.core.title = "Links fixture".into();
+        for (index, parts) in rows.iter().enumerate() {
+            let para = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            for &(text, target, bold, hidden) in *parts {
+                let props = CharProps {
+                    link: target.map(|t| format!("https://example.org/{t}")),
+                    bold: bold.then_some(true),
+                    hidden: hidden.then_some(true),
+                    ..Default::default()
+                };
+                para.insert_text(para.text.len(), text, &props).unwrap();
+            }
+        }
+        let mut s = Session::new(doc);
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let issues: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "linkText").collect();
+        let expected = [(1, 13, 23, "click here"), (2, 3, 13, "click here"), (2, 18, 28, "click here"), (3, 9, 19, "Click HERE")];
+        assert_eq!(issues.len(), expected.len(), "{issues:?}");
+        for (issue, (path, start, end, label)) in issues.into_iter().zip(expected) {
+            assert_eq!(issue["pos"], json!({"story": "body", "path": [path], "off": start}));
+            assert_eq!(issue["select"]["anchor"], issue["pos"]);
+            assert_eq!(issue["select"]["focus"], json!({"story": "body", "path": [path], "off": end}));
+            s.run("select.range", &issue["select"]).unwrap();
+            assert_eq!(s.selected_text(), label);
+        }
     }
 
     #[test]
