@@ -1325,6 +1325,81 @@ fn reading_layout_reflows_into_viewport_height_pages_without_changing_print_layo
     assert!(invalid.pages.iter().all(|p| p.w.is_finite() && p.h.is_finite()));
 }
 
+/// A wide inline diagram fits a reading column, including the drawing at its far edge (#4606).
+#[test]
+fn reading_layout_fits_a_wide_inline_diagram() {
+    crate::test_fonts();
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind};
+    use wordcraft_doc::props::Rgb;
+    let (w, h) = (420.0, 210.0);
+    let graphic = Graphic {
+        kind: GraphicKind::Diagram,
+        w,
+        h,
+        items: vec![GraphicItem::Shape {
+            rect: [w - 60.0, 0.0, 60.0, h],
+            kind: wordcraft_doc::para::ShapeKind::Rectangle,
+            fill: Some(Rgb::BLACK),
+            stroke: None,
+            stroke_width: 0.0,
+        }],
+        ..Default::default()
+    };
+    let mut doc = Document::from_text("\n\nAfter the diagram.");
+    let at = Pos::body(0, 0);
+    doc.insert_object(
+        &at,
+        InlineObject::Graphic { w, h, alt: "Diagram".into(), float: Default::default(), graphic: Arc::new(graphic) },
+        &Default::default(),
+    )
+    .unwrap();
+    // A picture that already fits should keep its size.
+    let small = Pos::body(1, 0);
+    doc.insert_object(&small, picture(90.0, 45.0, Default::default()), &Default::default()).unwrap();
+    let original = doc.clone();
+    let print = lay(&doc);
+    let authored = print.object(&at, 0).unwrap().rect;
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 300.0, read_height: 600.0, ..Default::default() };
+    let read = layout(&doc, &mut LayoutCache::new(), &opts);
+    let fitted = read.object(&at, 0).unwrap().rect;
+    let body = read.pages[0].body;
+    assert!(fitted.x >= body.x - 0.5 && fitted.right() <= body.right() + 0.5, "diagram {fitted:?} inside column {body:?}");
+    assert!(fitted.w < authored.w && (fitted.w / fitted.h - authored.w / authored.h).abs() < 0.01);
+    let drawn = flat(display::page_display(&doc, &read.pages[0], &Default::default()));
+    let edge = drawn.iter().find_map(|draw| if let display::Draw::Shape { rect, .. } = draw { Some(*rect) } else { None }).unwrap();
+    assert!((edge.right() - fitted.right()).abs() < 0.5 && edge.right() <= body.right() + 0.5, "diagram's last shape is visible: {edge:?}");
+    assert_eq!(read.object_at(0, edge.x + edge.w / 2.0, edge.y + edge.h / 2.0, 0.0).unwrap().pos(), at);
+    let small_print = print.object(&small, 0).unwrap().rect;
+    let small_read = read.object(&small, 0).unwrap().rect;
+    assert_eq!((small_read.w, small_read.h), (small_print.w, small_print.h));
+    let after = read.caret(&Pos::body(2, 0)).unwrap();
+    assert!(after.page > 0 || after.top >= small_read.bottom() - 0.5);
+    assert_eq!(doc, original);
+}
+
+/// The same-width Print and Read layouts must not reuse one another's sized inline objects.
+#[test]
+fn reading_layout_refits_inline_pictures_when_switching_views() {
+    crate::test_fonts();
+    let mut doc = Document::new();
+    doc.last_section.page_w = 300.0;
+    doc.last_section.margin_left = 18.0;
+    doc.last_section.margin_right = 18.0;
+    let at = Pos::body(0, 0);
+    doc.insert_object(&at, picture(420.0, 210.0, Default::default()), &Default::default()).unwrap();
+    let mut cache = LayoutCache::new();
+    let print = layout(&doc, &mut cache, &Default::default());
+    let print_rect = print.object(&at, 0).unwrap().rect;
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 300.0, read_height: 600.0, ..Default::default() };
+    let read = layout(&doc, &mut cache, &opts);
+    let fitted = read.object(&at, 0).unwrap().rect;
+    assert_eq!(read.pages[0].body.w, print.pages[0].body.w);
+    assert!(print_rect.right() > print.pages[0].body.right(), "oversized authored picture crosses the print margin");
+    assert!(fitted.right() <= read.pages[0].body.right() + 0.5 && fitted.w < print_rect.w);
+    let printed_again = layout(&doc, &mut cache, &Default::default()).object(&at, 0).unwrap().rect;
+    assert_eq!(printed_again, print_rect);
+}
+
 #[test]
 fn reading_layout_fits_a_wide_table_to_the_column() {
     crate::test_fonts();
@@ -15745,6 +15820,52 @@ fn a_square_wrapped_float_needs_clearance_for_its_effect_extent() {
         assert_eq!(empty_lines_beside(Wrap::Square, 26.9, mode, 9.0), 0);
         assert_eq!(empty_lines_beside(Wrap::Square, 27.1, mode, 9.0), 7);
     }
+}
+
+/// #6353: a paragraph's left, right and first-line indents position its text inside a gap,
+/// but the gap threshold is measured from the column edge, not the indent.
+#[test]
+fn float_wrap_gap_is_measured_from_the_column_edges() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let first = |mode, gap: f32, left, right, first_indent, gap_on_left: bool| {
+        let mut d = Document::from_text("x");
+        d.settings.compat_mode = Some(mode);
+        let width = d.last_section.text_width();
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[0]) else { panic!("expected a paragraph") };
+        p.props.indent_left = Some(left);
+        p.props.indent_right = Some(right);
+        p.props.indent_first = Some(first_indent);
+        let f = Float {
+            wrap: Wrap::Square,
+            h_rel: Anchor::Column,
+            v_rel: Anchor::Page,
+            x: if gap_on_left { gap } else { 0.0 },
+            y: d.last_section.margin_top,
+            ..Default::default()
+        };
+        d.insert_object(&Pos::body(0, 0), rect_shape(width - gap, 100.0, f), &Default::default()).unwrap();
+        let l = lay(&d);
+        let r = shapes(&l.pages[0].items)[0];
+        let (top, left, _) = lines_on(&l, 0)[0];
+        (top < r.bottom() - 0.01, left)
+    };
+    for mode in [14, wordcraft_doc::COMPAT_MODE_CURRENT] {
+        for (left, first_indent) in [(0.0, 0.0), (6.0, 0.0), (0.0, 6.0), (12.0, -12.0), (-6.0, 0.0)] {
+            let (beside, x) = first(mode, 18.1, left, 0.0, first_indent, true);
+            assert!(beside, "mode {mode}, left {left}, first {first_indent}: the column gap fits");
+            assert!((x - (left + first_indent)).abs() < 0.01, "the text keeps its indent: {x}");
+            assert!(
+                !first(mode, 17.9, left, 0.0, first_indent, true).0,
+                "mode {mode}, left {left}, first {first_indent}: the column gap is too narrow"
+            );
+        }
+        assert!(first(mode, 18.1, 0.0, 6.0, 0.0, false).0, "right indent in mode {mode}");
+        assert!(!first(mode, 17.9, 0.0, -6.0, 0.0, false).0, "negative right indent in mode {mode}");
+    }
+    let modern = wordcraft_doc::COMPAT_MODE_CURRENT;
+    assert!(first(modern, 34.0, 24.0, 0.0, 0.0, true).0, "the word fits after the indent");
+    assert!(!first(modern, 25.1, 24.0, 0.0, 0.0, true).0, "the modern layout still needs room for the first word");
 }
 
 #[test]
